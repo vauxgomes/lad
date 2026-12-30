@@ -1,210 +1,158 @@
 import numpy as np
 
+from lad.rule import Rule
+from lad.rulegenerator.boosting import get_boosted_weights
+from lad.rulegenerator.coverage import CoverageIndex
+
+CRITERIA = ('purity', 'discrepancy', 'coverage')
+WEIGHTINGS = ('frequency', 'boosting')
+
+
 class MaxPatterns():
+    '''
+    Eager rule generator: builds one rule for each distinct training instance
+    and predicts by weighted vote.
 
-    def __init__(self, binarizer, selector, purity):
-        self.__min_purity = purity
-        self.__rules = []
-        
-        self.__cutpoints = binarizer.get_cutpoints()
-        self.__selected = selector.get_selected()
+    A rule starts with every condition of its instance. Conditions are removed
+    one at a time while the purity stays at the minimum or above it.
 
-    def predict(self, X):
-        weights = {}
+    The criterion chooses, among the conditions that can be removed, the one
+    that leaves the best rule. The first condition wins the remaining ties.
 
-        for r in self.__rules:
+    - purity: highest purity, then lowest discrepancy
+    - discrepancy: lowest discrepancy, then highest purity (experimental)
+    - coverage: most covered instances of the class, then highest purity
 
-            label = r['label']
-            weight = r['weight']
+    The weighting gives the weight of the vote of each rule.
 
-            indexes = np.arange(X.shape[0])
+    - frequency: fraction of the instances of its class that generated it
+    - boosting: learned in n_rounds rounds; rules never chosen are dropped
 
-            for i, condition in enumerate(r['conditions']):
-                att = r['attributes'][i]
-                val = r['values'][i]
+    Attributes
+    ----------
+    rules_: list of Rule
+        The rules, sorted by label.
+    '''
 
-                if (condition):
-                    #print(f'att{att} <= {val}', end=', ')
-                    indexes = indexes[np.where(X.T[att, indexes] <= val)]
-                else:
-                    #print(f'att{att} > {val}', end=', ')
-                    indexes = indexes[np.where(X.T[att, indexes] > val)]
+    def __init__(self, binarizer, selector, purity, criterion='purity', weighting='frequency', n_rounds=10):
+        self._min_purity = purity
+        self._criterion = criterion
+        self._weighting = weighting
+        self._n_rounds = n_rounds
 
-            # print(r['label'])
-
-            for i in indexes:
-                weights[i] = weights.get(i, {})
-                weights[i][label] = weights[i].get(label, 0) + weight
-
-        predictions = []
-        for i in range(X.shape[0]):
-            if i not in weights:
-                predictions.append(self.__most_frequent_label)
-            else:
-                predictions.append(max(weights[i], key=weights[i].get))
-
-        return np.array(predictions)
-
-    def predict_proba(self, X):
-        predictions = self.predict(X)
-        output = np.zeros((len(X), self.__labels))
-
-        for i in range(len(X)):
-            output[i][predictions[i]] = 1
-
-        return output
+        cutpoints = binarizer.get_cutpoints()
+        self._cutpoints = [cutpoints[i] for i in selector.get_selected()]
 
     def fit(self, Xbin, y):
-        #
-        unique, counts = np.unique(y, return_counts=True) 
+        index = CoverageIndex(Xbin, y)
+        self._classes = index.classes
+        self._frequencies = index.totals/index.totals.sum()
 
-        #   
-        self.__rules.clear()
-        self.__labels = len(np.unique(y))
-        self.__most_frequent_label = unique[np.argmax(counts)]        
+        generated = {}  # (label, attributes, values): number of instances
+        purities = {}
 
-        #
-        rules_weights = []
-        labels_weights = {}
+        for instance, repetitions in zip(index.rows, index.weights.sum(axis=1)):
+            attributes, purity, label = self._prune(index, instance)
+            key = (label, tuple(attributes), tuple(instance[attributes]))
 
-        for instance in np.unique(Xbin, axis=0):
-            attributes = list(np.arange(instance.shape[0]))
+            generated[key] = generated.get(key, 0) + repetitions
+            purities[key] = purity
 
-            # Stats
-            repet, _, purity, label, discrepancy = self.__get_stats(
-                Xbin, y, instance, attributes)
+        if self._weighting == 'boosting':
+            weights = self._get_boosted_weights(index, generated)
+        else:
+            weights = self._get_frequencies(generated)
 
-            # Choosing rule's attributes
-            while len(attributes) > 1:
-                best = None  # Actually, the worst
-                __attributes = attributes.copy()
+        self.rules_ = [
+            Rule.from_binary(*key, self._cutpoints, weight=float(weight), purity=purities[key])
+            for key, weight in zip(generated, weights) if weight > 0]
+        self.rules_.sort(key=lambda rule: rule.label)
 
-                # Find the best attribute to be removed
-                for att in attributes:
-                    # Candidate
-                    __attributes.remove(att)
+        return self
 
-                    # Stats
-                    _, _, __purity, _, __discrepancy = self.__get_stats(
-                        Xbin, y, instance, __attributes)
+    def predict(self, X):
+        return self._classes[self._vote(X).argmax(axis=1)]
 
-                    # Testing candidate
-                    if __purity >= self.__min_purity:
-                        if __purity > purity or (__purity == purity and __discrepancy < discrepancy):
-                            best = att
-                            purity = __purity
-                            discrepancy = __discrepancy
+    def predict_proba(self, X):
+        votes = self._vote(X)
 
-                    #
-                    __attributes.append(att)
+        return votes/votes.sum(axis=1, keepdims=True)
 
-                if best is None:
-                    break
+    def _vote(self, X):
+        ''' Weight of the rules that cover each instance, by class '''
+        votes = np.zeros((len(X), len(self._classes)))
 
-                # Update rule
-                attributes.remove(best)
+        for rule in self.rules_:
+            votes[rule.covers(X), np.searchsorted(self._classes, rule.label)] += rule.weight
 
-                # Turn's stats
-                _, _, purity, label, discrepancy = self.__get_stats(
-                    Xbin, y, instance, attributes)
+        # Without rules, what is left is the frequency of the classes
+        votes[~votes.any(axis=1)] = self._frequencies
 
-            # Forming rule object
-            r = {
-                'label': label,
-                'attributes': attributes.copy(),
-                'conditions': list(instance[attributes]),
-                'purity': purity
-            }
+        return votes
 
-            # Storing rule
-            if r not in self.__rules:
-                self.__rules.append(r)
-                rules_weights.append(repet)
-            else:
-                # When the same rule as build more than once
-                rules_weights[self.__rules.index(r)] += repet
+    @staticmethod
+    def _get_frequencies(generated):
+        ''' Fraction of the instances of the class of each rule that generated it '''
+        totals = {}
 
-            labels_weights[label] = labels_weights.get(label, 0) + repet
+        for (label, *_), n in generated.items():
+            totals[label] = totals.get(label, 0) + n
 
-        # Reweighting
-        for i, r in enumerate(self.__rules):
-            r['weight'] = rules_weights[i]/labels_weights[r['label']]
+        return [n/totals[label] for (label, *_), n in generated.items()]
 
-        self.__adjust()        
+    def _get_boosted_weights(self, index, generated):
+        covered = np.array([(index.rows[:, list(attributes)] == values).all(axis=1)
+                            for _, attributes, values in generated])
+        columns = np.searchsorted(index.classes, [label for label, *_ in generated])
 
-    def __adjust(self):
-        for r in self.__rules:
-            conditions = {}
-            cutpoints = [self.__cutpoints[i] for i in self.__selected[r['attributes']]]
+        return get_boosted_weights(covered, columns, index.weights, self._n_rounds)
 
-            for i, (att, value) in enumerate(cutpoints):
-                condition = conditions.get(att, {})
-                symbol = r['conditions'][i]  # True: <=, False: >
+    def _prune(self, index, instance):
+        ''' Attributes kept in the rule of an instance, its purity and label '''
+        search = index.search(instance)
+        attributes, coverages, distances = search.candidates()
 
-                if symbol: condition[symbol] = min(value, condition.get(symbol, value))
-                else: condition[symbol] = max(value, condition.get(symbol, value))
+        while len(attributes) > 1:
+            purities = coverages.max(axis=1)/coverages.sum(axis=1)
+            pure = np.flatnonzero(purities >= self._min_purity)
 
-                conditions[att] = condition
+            if len(pure) == 0:
+                break
 
-            r['attributes'].clear()
-            r['conditions'].clear()
-            r['values'] = []
-            
-            for att in conditions:
-                for condition in conditions[att]:
-                    r['attributes'].append(att)
-                    r['conditions'].append(condition == '<=')
-                    r['values'].append(conditions[att][condition])
+            best = self._choose(index.totals, purities[pure], coverages[pure], distances[pure])
+            search.remove(attributes[pure[best]])
+            attributes, coverages, distances = search.candidates()
 
-        self.__rules.sort(key=lambda x: x['label'])
+        coverage = search.coverage
 
-    def __get_stats(self, Xbin, y, instance, attributes):
-        covered = np.where(
-            (Xbin[:, attributes] == instance[attributes]).all(axis=1))
-        uncovered = np.setdiff1d(np.arange(Xbin.shape[0]), covered[0])
+        return attributes, coverage.max()/coverage.sum(), index.classes[np.argmax(coverage)]
 
-        unique, counts = np.unique(y[covered], return_counts=True)
-        argmax = np.argmax(counts)
-        purity = counts[argmax]/len(covered[0])
-        label = unique[argmax]
+    def _choose(self, totals, purities, coverages, distances):
+        ''' Position of the best candidate '''
+        if self._criterion == 'coverage':
+            order = -coverages.max(axis=1), -purities
+        else:
+            order = -purities, self._get_discrepancies(totals, coverages, distances)
 
-        uncovered_class = uncovered[y[uncovered] == label]
-        uncovered_other = uncovered[y[uncovered] != label]
+            if self._criterion == 'discrepancy':
+                order = order[::-1]
 
-        distance_class = np.sum(np.bitwise_xor(
-            Xbin[uncovered_class][:, attributes],
-            instance[attributes]
-        ))
+        # The last key of lexsort is the first to be compared
+        return np.lexsort(order[::-1])[0]
 
-        distance_other = np.sum(np.bitwise_xor(
-            Xbin[uncovered_other][:, attributes],
-            instance[attributes]
-        ))
+    @staticmethod
+    def _get_discrepancies(totals, coverages, distances):
+        '''
+        Ratio, for each candidate, between the average distances to the
+        uncovered instances of its class and of the others
+        '''
+        candidates, labels = np.arange(len(coverages)), coverages.argmax(axis=1)
+        uncovered = totals - coverages
 
-        discrepancy = (max(1.0, distance_class)/max(1.0, len(uncovered_class)) /
-                       max(1.0, distance_other)/max(1.0, len(uncovered_other)))
+        same_distance, same_count = distances[candidates, labels], uncovered[candidates, labels]
+        other_distance, other_count = distances.sum(axis=1) - same_distance, uncovered.sum(axis=1) - same_count
 
-        return len(covered), counts[argmax], purity, label, discrepancy
+        average_same = np.maximum(1, same_distance)/np.maximum(1, same_count)
+        average_others = np.maximum(1, other_distance)/np.maximum(1, other_count)
 
-    def __str__(self):
-        s = f'MaxPatterns Set of Rules [{len(self.__rules)}]:\n'
-        
-        for r in self.__rules:
-            label = r['label']
-            # weight = r['weight']
-            conditions = []
-
-            for i, condition in enumerate(r['conditions']):
-                att = r['attributes'][i]
-                val = r['values'][i]
-
-                if (condition):
-                    conditions.append(f'att{att} <= {val:.4}')
-                else:
-                    conditions.append(f'att{att} > {val:.4}')
-
-            # Label -> CONDITION_1 AND CONDITION_2 AND CONDITION_n
-            s += f'{label} \u2192 {" AND ".join(conditions)}\n'
-
-        return s
-
+        return average_same/average_others

@@ -1,63 +1,61 @@
 import numpy as np
 
 
-class UnWeightedSetCoveringProblem():
-
-    ''' Set covering problem builder '''
+class GreedySetCover():
+    '''
+    Selects columns until every pair of instances of different classes that can
+    be separated is separated, always taking the one that separates most pairs.
+    '''
 
     def __init__(self):
-        self.__scp = []
+        self._selected = []
+
+    def get_selected(self):
+        return np.array(self._selected, dtype=int)
 
     def fit(self, Xbin, y):
-        self.__scp.clear()
-        labels = np.unique(y)
+        self._selected.clear()
+        labels = np.unique(y, return_inverse=True)[1]
+        cells = np.zeros(len(labels), dtype=int)
 
-        for i in range(len(labels)):
-            for j in range(i + 1, len(labels)):
+        # There are no columns when no cutpoint could be created
+        while Xbin.shape[1]:
+            separated = self._count_separated(Xbin, labels, cells)
+            best = np.argmax(separated)
 
-                # Crossover
-                for u in Xbin[y == labels[i]]:
-                    for v in Xbin[y == labels[j]]:
-                        self.__scp.append(np.bitwise_xor(u, v))
+            if separated[best] == 0:
+                break
 
-        self.__scp = np.array(self.__scp)
+            cells = np.unique(2*cells + Xbin[:, best], return_inverse=True)[1]
+            self._selected.append(best)
 
-        return self.__scp
+        self._selected.sort()
 
-
-class GreedySetCover():
-    
-    ''' Set covering problem solver '''
-    
-    def __init__(self):
-        self.__selected = []
-        self.__scp = None
-        
-    def get_selected(self):
-        return np.array(self.__selected)
-        
-    def fit(self, Xbin, y):        
-        self.__selected.clear()
-        
-        builder = UnWeightedSetCoveringProblem()
-        scp = builder.fit(Xbin, y)
-        
-        # print('SCP', scp.shape)
-                      
-        while len(scp):
-            sum_ = scp.sum(axis=0)
-            att = np.argmax(sum_)
-            
-            if sum_[att] == 0: break
-
-            scp = np.delete(scp, np.where(scp[:, att]), axis=0)
-            self.__selected.append(att)
-            
-        self.__selected.sort()
-            
     def transform(self, Xbin):
-        return Xbin[:, self.__selected]
-    
+        return Xbin[:, self._selected]
+
     def fit_transform(self, Xbin, y):
         self.fit(Xbin, y)
         return self.transform(Xbin)
+
+    @staticmethod
+    def _count_separated(Xbin, labels, cells):
+        '''
+        Pairs that each column would separate, among those not separated yet.
+
+        Instances in the same cell are equal in every selected column. A column
+        separates the pairs with one instance on each side of it, except those
+        of the same class.
+        '''
+        order = np.lexsort((labels, cells))
+        new_cell = np.diff(cells[order], prepend=-1) != 0
+        new_group = new_cell | (np.diff(labels[order], prepend=-1) != 0)
+
+        def count_pairs(starts):
+            starts = np.flatnonzero(starts)
+            sizes = np.diff(starts, append=len(order))
+            true = np.add.reduceat(Xbin[order], starts, axis=0, dtype=np.int64)
+
+            return (true*(sizes[:, None] - true)).sum(axis=0)
+
+        return count_pairs(new_cell) - count_pairs(new_group)

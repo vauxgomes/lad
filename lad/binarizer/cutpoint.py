@@ -1,57 +1,62 @@
-#!/usr/bin/env python
 import numpy as np
 
 
+def binarize(X, cutpoints):
+    ''' One column for each (attribute, value): True when attribute <= value '''
+    Xbin = np.empty((len(X), len(cutpoints)), dtype=bool)
+
+    for i, (attribute, value) in enumerate(cutpoints):
+        Xbin[:, i] = X[:, attribute] <= value
+
+    return Xbin
+
+
 class CutpointBinarizer():
+    '''
+    Turns numeric attributes into binary ones.
+
+    A cutpoint is created halfway between two consecutive values of an attribute
+    when the classes change from one to the other. Each cutpoint becomes a
+    column that is True when the attribute is lower than or equal to it.
+
+    Attributes
+    ----------
+    tolerance: float
+        Values that differ by this much or less are not separated.
+    '''
 
     def __init__(self, tolerance=0.0):
-        self.__tolerance = tolerance
-        self.__cutpoints = {}
-        self.__size = 0
+        self._tolerance = tolerance
+        self._cutpoints = {}
 
     def get_cutpoints(self):
-        return self.__cutpoints
+        ''' {column: (attribute, value)} '''
+        return self._cutpoints
 
     def fit(self, X, y):
-        self.__cutpoints.clear()
+        self._cutpoints.clear()
 
-        att = -1
-        for row in X.T:
-            att += 1
-            labels = None  # Previuos labels
-            u = -9999  # Previuos xi
+        classes, labels = np.unique(y, return_inverse=True)
 
-            # Finding transitions
-            for v in sorted(np.unique(row)):
-                variation = v - u  # Current - Previous
+        for attribute, column in enumerate(X.T):
+            values, rows = np.unique(column, return_inverse=True)
 
-                # Classes where v appears
-                indexes = np.where(row == v)[0]
-                __labels = set(y[indexes])
+            # Which classes have each value
+            has = np.zeros((len(values), len(classes)), dtype=bool)
+            has[rows, labels] = True
 
-                # Main condition
-                if labels is not None and variation > self.__tolerance:
+            # A value shared by classes is always separated from the previous one
+            changed = (has[1:].sum(axis=1) > 1) | (has[1:] != has[:-1]).any(axis=1)
+            gaps = values[1:] - values[:-1]
+            middles = values[:-1] + gaps/2.0
 
-                    # Testing for transition
-                    if (len(labels) > 1 or len(__labels) > 1) or labels != __labels:
-                        cid = len(self.__cutpoints)
-                        self.__cutpoints[cid] = (att, u + variation/2.0)
+            for value in middles[changed & (gaps > self._tolerance)]:
+                self._cutpoints[len(self._cutpoints)] = (attribute, value)
 
-                labels = __labels
-                u = v
-
-        return self.__cutpoints
+        return self._cutpoints
 
     def transform(self, X):
-        Xbin = np.empty((X.shape[0], 0), bool)
-
-        for att, cutpoint in self.__cutpoints.values():
-            # Binarizing
-            row = X.T[att]
-            row = row.reshape(X.shape[0], 1) <= cutpoint
-            Xbin = np.hstack((Xbin, row))
-
-        return Xbin
+        return binarize(X, self._cutpoints.values())
 
     def fit_transform(self, X, y):
         self.fit(X, y)

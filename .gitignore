@@ -6,6 +6,13 @@ __pycache__/
 # Jupyter Notebook
 .ipynb_checkpoints
 
+# Packaging and test artifacts
+*.egg-info/
+build/
+dist/
+.coverage
+.pytest_cache/
+
 # Environments
 .env
 .venv
@@ -15,6 +22,20 @@ ENV/
 env.bak/
 venv.bak/
 
+# Paper drafts
+.paper/
+
+# Specs and ideas, kept out of the public repository
+/specs/
+/docs/ideas.md
+.ideas/
+
 # Temp files
 tmp/
 .~*#
+
+# Report of scripts/report.py
+/report/
+
+# Saved results of benchmarks and experiments
+/.results/
