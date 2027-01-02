@@ -34,6 +34,50 @@ uses only four of them, and repeats only Iris and Wine. `--real` adds the public
 - **Time** depends on what else the computer is doing. To compare it, run nothing at the same time.
   Accuracy and rules do not change between runs.
 
+## Trying an idea before changing the code
+
+`screen.py` compares a prototype with the current classifier, in the 28 datasets, with 5 repetitions of the
+5 folds of this benchmark. The parameters of both are chosen in each fold, with 5 folds inside the training
+set. The prototype is a file in [candidates/](candidates/):
+
+```python
+# benchmarks/candidates/my_idea.py
+BASELINE = 'eager'                                  # or 'lazy': the mode it is compared with
+GRID = [{'purity': 0.95}, {'purity': 0.8}]          # up to 24 combinations
+
+def build(**params):                                # a scikit-learn classifier, with rules_
+    ...
+```
+
+To test variants, give `VARIANTS = {name: (baseline, grid, build)}` in place of the three names. Leave the
+current behavior out of the grid; otherwise the comparison would hide in it. The combinations are fitted one
+after the other on the same training set, in the same process, so a prototype may keep what they share.
+
+```sh
+$ python benchmarks/screen.py --candidate my_idea --quick              # a few datasets, only to find errors
+$ python benchmarks/screen.py --candidate my_idea
+$ python benchmarks/screen.py --candidate my_idea --select balanced    # chooses by balanced accuracy
+```
+
+The unit of the decision is the dataset, with the average of its folds, because the folds reuse the same
+data. The test is the paired, one-sided Wilcoxon. A prototype passes by any of these routes:
+
+| Route | Needs | And must not |
+| -- | -- | -- |
+| Accuracy | Higher accuracy, p < 0.10 | Lose more than 0.3 points of balanced accuracy |
+| Size | 20% fewer rules (eager) or conditions per rule (lazy), in the median | Lose more than 0.3 points of accuracy or balanced accuracy |
+| Rare class | Higher balanced accuracy, p < 0.10 | Lose more than 1 point of accuracy, or any macro F1 |
+
+- **Passing is not a proof.** With many ideas on the same datasets, some look good by chance. That is why
+  other public datasets are reserved in [real_data.py](real_data.py): no model runs on them before the final
+  confirmation, and `screen.py` refuses them without `--reserved`.
+- **The other metrics are only informative:** MCC, log-loss, AUC, time and, when the smallest class has at
+  most half of the instances of the largest, its F2.
+- **The references are measured once** and reused until `lad/`, the grid or a library changes, so the times
+  may come from different runs. Do not compare them without measuring both again.
+- **Everything is saved** in `.results/screen/`, ignored by git: the predictions, the probabilities, the test
+  instances and the chosen parameters of each fold. `get_scores` calculates the metrics from them.
+
 ## Report before a release
 
 `scripts/report.py` compares the current code with the last tag. GitHub runs it on every push to
